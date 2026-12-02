@@ -6,22 +6,19 @@ namespace SecretsLib.Platforms
 {
     internal static class LinuxSecretsManager
     {
-        [StructLayout(LayoutKind.Sequential)]
-        private struct SecretSchemaAttribute
-        {
-            public IntPtr Name;
-            public int Type;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct SecretSchema
-        {
-            public IntPtr Name;
-            public int Flags;
-
-            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)]
-            public SecretSchemaAttribute[]? Attributes;
-        }
+        // Native layout of libsecret's SecretSchema (secret-schema.h):
+        //   const gchar *name; SecretSchemaFlags flags; SecretSchemaAttribute attributes[32];
+        //   gint reserved; gpointer reserved1..reserved7;
+        // The trailing reserved fields must exist and be zero: libsecret treats a schema with
+        // reserved > 0 as heap-allocated and will ref/unref (and eventually g_free) it.
+        private const int SchemaAttributeCount = 32;
+        private static readonly int PtrSize = IntPtr.Size;
+        private static readonly int SchemaFlagsOffset = PtrSize;
+        private static readonly int SchemaAttributeSize = Align(PtrSize + sizeof(int), PtrSize);
+        private static readonly int SchemaAttributesOffset = Align(PtrSize + sizeof(int), PtrSize);
+        private static readonly int SchemaReservedOffset = SchemaAttributesOffset + SchemaAttributeCount * SchemaAttributeSize;
+        private static readonly int SchemaReserved1Offset = Align(SchemaReservedOffset + sizeof(int), PtrSize);
+        private static readonly int SchemaSize = SchemaReserved1Offset + 7 * PtrSize;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct GError
@@ -39,7 +36,7 @@ namespace SecretsLib.Platforms
 
         [DllImport(LibSecret, CallingConvention = CallingConvention.Cdecl)]
         private static extern bool secret_password_storev_sync(
-            ref SecretSchema schema,
+            IntPtr schema,
             IntPtr attributes,
             IntPtr collection,
             string label,
@@ -49,14 +46,14 @@ namespace SecretsLib.Platforms
 
         [DllImport(LibSecret, CallingConvention = CallingConvention.Cdecl)]
         private static extern IntPtr secret_password_lookupv_sync(
-            ref SecretSchema schema,
+            IntPtr schema,
             IntPtr attributes,
             IntPtr cancellable,
             out IntPtr error);
 
         [DllImport(LibSecret, CallingConvention = CallingConvention.Cdecl)]
         private static extern bool secret_password_clearv_sync(
-            ref SecretSchema schema,
+            IntPtr schema,
             IntPtr attributes,
             IntPtr cancellable,
             out IntPtr error);
@@ -83,18 +80,18 @@ namespace SecretsLib.Platforms
         [DllImport(LibGlib, CallingConvention = CallingConvention.Cdecl)]
         private static extern void g_hash_table_destroy(IntPtr hashTable);
 
-        [DllImport(LibGlib, CallingConvention = CallingConvention.Cdecl)]
-        private static extern IntPtr g_str_hash(IntPtr v);
+        private const string LibDl = "libdl.so.2";
+        private const int RtldNow = 2;
 
-        [DllImport(LibGlib, CallingConvention = CallingConvention.Cdecl)]
-        private static extern bool g_str_equal(IntPtr v1, IntPtr v2);
+        [DllImport(LibDl, CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr dlopen(string fileName, int flags);
 
-        [DllImport(LibGlib, CallingConvention = CallingConvention.Cdecl)]
-        private static extern void g_free(IntPtr ptr);
+        [DllImport(LibDl, CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr dlsym(IntPtr handle, string symbol);
 
         public static void StoreSecret(string key, string secret)
         {
-            SecretSchema schema = BuildSchema();
+            IntPtr schema = BuildSchema();
             IntPtr attributes = IntPtr.Zero;
 
             try
@@ -102,7 +99,7 @@ namespace SecretsLib.Platforms
                 attributes = BuildAttributes(key);
 
                 bool ok = secret_password_storev_sync(
-                    ref schema,
+                    schema,
                     attributes,
                     IntPtr.Zero,
                     key,
@@ -124,13 +121,13 @@ namespace SecretsLib.Platforms
                     g_hash_table_destroy(attributes);
                 }
 
-                FreeSchema(ref schema);
+                FreeSchema(schema);
             }
         }
 
         public static string? LookupSecret(string key)
         {
-            SecretSchema schema = BuildSchema();
+            IntPtr schema = BuildSchema();
             IntPtr attributes = IntPtr.Zero;
 
             try
@@ -138,7 +135,7 @@ namespace SecretsLib.Platforms
                 attributes = BuildAttributes(key);
 
                 IntPtr result = secret_password_lookupv_sync(
-                    ref schema,
+                    schema,
                     attributes,
                     IntPtr.Zero,
                     out IntPtr error);
@@ -166,13 +163,13 @@ namespace SecretsLib.Platforms
                     g_hash_table_destroy(attributes);
                 }
 
-                FreeSchema(ref schema);
+                FreeSchema(schema);
             }
         }
 
         public static void ClearSecret(string key)
         {
-            SecretSchema schema = BuildSchema();
+            IntPtr schema = BuildSchema();
             IntPtr attributes = IntPtr.Zero;
 
             try
@@ -180,7 +177,7 @@ namespace SecretsLib.Platforms
                 attributes = BuildAttributes(key);
 
                 bool ok = secret_password_clearv_sync(
-                    ref schema,
+                    schema,
                     attributes,
                     IntPtr.Zero,
                     out IntPtr error);
@@ -199,66 +196,68 @@ namespace SecretsLib.Platforms
                     g_hash_table_destroy(attributes);
                 }
 
-                FreeSchema(ref schema);
+                FreeSchema(schema);
             }
         }
 
-        private static SecretSchema BuildSchema()
+        private static IntPtr BuildSchema()
         {
-            SecretSchema schema = new SecretSchema
-            {
-                Name = StringToUtf8HGlobal(SchemaName),
-                Flags = 0,
-                Attributes = new SecretSchemaAttribute[32],
-            };
+            IntPtr schema = Marshal.AllocHGlobal(SchemaSize);
 
-            schema.Attributes[0] = new SecretSchemaAttribute
+            for (int offset = 0; offset < SchemaSize; offset++)
             {
-                Name = StringToUtf8HGlobal(AttrKey),
-                Type = 0,
-            };
+                Marshal.WriteByte(schema, offset, 0);
+            }
 
-            schema.Attributes[1] = new SecretSchemaAttribute
-            {
-                Name = IntPtr.Zero,
-                Type = 0,
-            };
+            Marshal.WriteIntPtr(schema, 0, StringToUtf8HGlobal(SchemaName));
+            Marshal.WriteInt32(schema, SchemaFlagsOffset, 0);
+
+            // attributes[0] = { "key", SECRET_SCHEMA_ATTRIBUTE_STRING }; attributes[1] stays zeroed as terminator.
+            Marshal.WriteIntPtr(schema, SchemaAttributesOffset, StringToUtf8HGlobal(AttrKey));
+            Marshal.WriteInt32(schema, SchemaAttributesOffset + PtrSize, 0);
 
             return schema;
         }
 
-        private static void FreeSchema(ref SecretSchema schema)
+        private static void FreeSchema(IntPtr schema)
         {
-            if (schema.Name != IntPtr.Zero)
-            {
-                Marshal.FreeHGlobal(schema.Name);
-                schema.Name = IntPtr.Zero;
-            }
-
-            if (schema.Attributes == null)
+            if (schema == IntPtr.Zero)
             {
                 return;
             }
 
-            for (int i = 0; i < schema.Attributes.Length; i++)
+            IntPtr name = Marshal.ReadIntPtr(schema, 0);
+            if (name != IntPtr.Zero)
             {
-                if (schema.Attributes[i].Name == IntPtr.Zero)
-                {
-                    continue;
-                }
-                
-                Marshal.FreeHGlobal(schema.Attributes[i].Name);
-                schema.Attributes[i].Name = IntPtr.Zero;
+                Marshal.FreeHGlobal(name);
             }
+
+            for (int i = 0; i < SchemaAttributeCount; i++)
+            {
+                IntPtr attributeName = Marshal.ReadIntPtr(schema, SchemaAttributesOffset + i * SchemaAttributeSize);
+                if (attributeName == IntPtr.Zero)
+                {
+                    break;
+                }
+
+                Marshal.FreeHGlobal(attributeName);
+            }
+
+            Marshal.FreeHGlobal(schema);
+        }
+
+        private static int Align(int value, int alignment)
+        {
+            return (value + alignment - 1) / alignment * alignment;
         }
 
         private static IntPtr BuildAttributes(string key)
         {
             IntPtr table = g_hash_table_new_full(
-                Marshal.GetFunctionPointerForDelegate(_gStrHash),
-                Marshal.GetFunctionPointerForDelegate(_gStrEqual),
-                Marshal.GetFunctionPointerForDelegate(_gFree),
-                Marshal.GetFunctionPointerForDelegate(_gFree));
+                GlibFunctions.StrHash,
+                GlibFunctions.StrEqual,
+                GlibFunctions.Free,
+                GlibFunctions.Free);
 
             if (table == IntPtr.Zero)
             {
@@ -350,12 +349,37 @@ namespace SecretsLib.Platforms
             return ptr;
         }
 
-        private delegate IntPtr GHashFunc(IntPtr key);
-        private delegate bool GEqualFunc(IntPtr a, IntPtr b);
-        private delegate void GDestroyNotify(IntPtr data);
+        // Native GLib function pointers. GLib (and libsecret's worker threads) call these directly,
+        // so no managed reverse-P/Invoke thunks are involved.
+        private static class GlibFunctions
+        {
+            internal static readonly IntPtr StrHash;
+            internal static readonly IntPtr StrEqual;
+            internal static readonly IntPtr Free;
 
-        private static readonly GHashFunc _gStrHash = new GHashFunc(g_str_hash);
-        private static readonly GEqualFunc _gStrEqual = new GEqualFunc(g_str_equal);
-        private static readonly GDestroyNotify _gFree = new GDestroyNotify(g_free);
+            static GlibFunctions()
+            {
+                IntPtr glib = dlopen(LibGlib, RtldNow);
+                if (glib == IntPtr.Zero)
+                {
+                    throw new InvalidOperationException($"Failed to load {LibGlib}.");
+                }
+
+                StrHash = Resolve(glib, "g_str_hash");
+                StrEqual = Resolve(glib, "g_str_equal");
+                Free = Resolve(glib, "g_free");
+            }
+
+            private static IntPtr Resolve(IntPtr library, string symbol)
+            {
+                IntPtr address = dlsym(library, symbol);
+                if (address == IntPtr.Zero)
+                {
+                    throw new InvalidOperationException($"Failed to resolve {symbol} in {LibGlib}.");
+                }
+
+                return address;
+            }
+        }
     }
 }
