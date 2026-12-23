@@ -54,6 +54,29 @@ namespace SecretsLib
         }
 
         /// <summary>
+        /// Lookup a previously stored secret without ever asking the user to unlock the keyring, e.g. from a
+        /// background service. Only Linux has a keyring that can be locked separately.
+        /// </summary>
+        /// <param name="key">The key to find the secret</param>
+        /// <param name="locked">True if the secret exists but the keyring that holds it is locked</param>
+        /// <returns>The secret, or null if there is none or it is locked</returns>
+        public static string? LookupSecretWithoutPrompt(string key, out bool locked)
+        {
+            if (!Initialized)
+            {
+                throw new InvalidOperationException("Secrets manager has not been initialized");
+            }
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                return LinuxSecretsManager.LookupSecretWithoutPrompt(key, out locked);
+            }
+
+            locked = false;
+            return LookupSecret(key);
+        }
+
+        /// <summary>
         /// Lookup a previously stored secret
         /// </summary>
         /// <param name="key">The key to find the secret</param>
