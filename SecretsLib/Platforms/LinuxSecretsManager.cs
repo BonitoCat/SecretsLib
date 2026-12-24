@@ -58,6 +58,44 @@ namespace SecretsLib.Platforms
             IntPtr cancellable,
             out IntPtr error);
 
+        // SecretSearchFlags: load the secrets, but without SECRET_SEARCH_UNLOCK, so no prompt is shown.
+        private const int SearchAll = 1 << 1;
+        private const int SearchLoadSecrets = 1 << 3;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GList
+        {
+            public IntPtr Data;
+            public IntPtr Next;
+            public IntPtr Previous;
+        }
+
+        [DllImport(LibSecret, CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr secret_password_searchv_sync(
+            IntPtr schema,
+            IntPtr attributes,
+            int flags,
+            IntPtr cancellable,
+            out IntPtr error);
+
+        [DllImport(LibSecret, CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr secret_retrievable_retrieve_secret_sync(
+            IntPtr retrievable,
+            IntPtr cancellable,
+            out IntPtr error);
+
+        [DllImport(LibSecret, CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr secret_value_get_text(IntPtr value);
+
+        [DllImport(LibSecret, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void secret_value_unref(IntPtr value);
+
+        [DllImport(LibGlib, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void g_list_free(IntPtr list);
+
+        [DllImport("libgobject-2.0.so.0", CallingConvention = CallingConvention.Cdecl)]
+        private static extern void g_object_unref(IntPtr instance);
+
         [DllImport(LibSecret, CallingConvention = CallingConvention.Cdecl)]
         private static extern void secret_password_free(IntPtr password);
 
@@ -116,6 +154,68 @@ namespace SecretsLib.Platforms
             }
             finally
             {
+                if (attributes != IntPtr.Zero)
+                {
+                    g_hash_table_destroy(attributes);
+                }
+
+                FreeSchema(schema);
+            }
+        }
+
+        /// <summary>Looks up a secret without ever asking the user to unlock the keyring.</summary>
+        public static string? LookupSecretWithoutPrompt(string key, out bool locked)
+        {
+            locked = false;
+            IntPtr schema = BuildSchema();
+            IntPtr attributes = IntPtr.Zero;
+            IntPtr items = IntPtr.Zero;
+
+            try
+            {
+                attributes = BuildAttributes(key);
+                items = secret_password_searchv_sync(schema, attributes, SearchAll | SearchLoadSecrets, IntPtr.Zero, out IntPtr error);
+                ThrowIfError(error, "search");
+
+                string? secret = null;
+                for (IntPtr node = items; node != IntPtr.Zero;)
+                {
+                    GList item = Marshal.PtrToStructure<GList>(node);
+                    if (secret == null)
+                    {
+                        // An entry whose secret cannot be read is in a locked collection.
+                        IntPtr value = secret_retrievable_retrieve_secret_sync(item.Data, IntPtr.Zero, out IntPtr retrieveError);
+                        if (retrieveError != IntPtr.Zero)
+                        {
+                            g_error_free(retrieveError);
+                        }
+
+                        if (value == IntPtr.Zero)
+                        {
+                            locked = true;
+                        }
+                        else
+                        {
+                            IntPtr text = secret_value_get_text(value);
+                            secret = text == IntPtr.Zero ? null : PtrToStringUtf8(text);
+                            secret_value_unref(value);
+                        }
+                    }
+
+                    g_object_unref(item.Data);
+                    node = item.Next;
+                }
+
+                locked = locked && secret == null;
+                return secret;
+            }
+            finally
+            {
+                if (items != IntPtr.Zero)
+                {
+                    g_list_free(items);
+                }
+
                 if (attributes != IntPtr.Zero)
                 {
                     g_hash_table_destroy(attributes);
